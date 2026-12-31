@@ -9,12 +9,10 @@ You can also include images in this folder and reference them in the markdown. E
 
 ## How it works
 
-Explain how your project works
-
+Input synchronizer that "learns" certain messages and fires on those messages only through SPI. 
 ## How to test
 
-Explain how to use your project
-
+Test through test.py
 ## External hardware
 
-List external hardware used in your project (e.g. PMOD, LED display, etc), if any
+None yet
