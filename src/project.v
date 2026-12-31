@@ -5,7 +5,7 @@
 
 `default_nettype none
 
-module tt_um_example (
+module tt_um_aryan_singh326_spi_trigger (
     input  wire [7:0] ui_in,    // Dedicated inputs
     output wire [7:0] uo_out,   // Dedicated outputs
     input  wire [7:0] uio_in,   // IOs: Input path
@@ -16,12 +16,26 @@ module tt_um_example (
     input  wire       rst_n     // reset_n - low to reset
 );
 
-  // All output pins must be assigned. If not used, assign to 0.
-  assign uo_out  = ui_in + uio_in;  // Example: ou_out is the sum of ui_in and uio_in
-  assign uio_out = 0;
-  assign uio_oe  = 0;
+  wire       sclk_rise;
+  wire       byte_valid;
+  wire [7:0] byte_data;
 
-  // List all unused inputs to prevent warnings
-  wire _unused = &{ena, clk, rst_n, 1'b0};
+  spi_rx rx (
+      .clk       (clk),
+      .rst_n     (rst_n),
+      .sclk      (ui_in[0]),
+      .data      (ui_in[1]),
+      .cs_n      (ui_in[2]),
+      .sclk_rise (sclk_rise),
+      .byte_valid(byte_valid),
+      .byte_data (byte_data)
+  );
+
+  // uo[7] and uo[6] are temporary, so the tests can see inside
+  assign uo_out  = {byte_valid, sclk_rise, 6'b0};
+  assign uio_out = byte_data;  // LAST_BYTE
+  assign uio_oe  = 8'hFF;      // all uio pins are outputs
+
+  wire _unused = &{ena, ui_in[7:3], uio_in, 1'b0};
 
 endmodule
