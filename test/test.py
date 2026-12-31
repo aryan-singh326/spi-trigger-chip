@@ -8,6 +8,18 @@ from cocotb.utils import get_sim_time
 HALF_BIT = 50  # ns, so SCLK runs at 10 MHz
 
 
+def settings_bits(pattern, wild=(0, 0, 0, 0), n=1, repeat=0):
+    """The 80-bit load, in the order from rule C1. First bit first."""
+    full = list(pattern) + [random.randrange(256) for _ in range(4 - len(pattern))]
+    fields = [(b, 8) for b in full] + [(b, 8) for b in wild]
+    fields += [(n, 8), (len(pattern) - 1, 2), (0, 2), (repeat, 1), (0, 1), (0, 2)]
+    return [(value >> i) & 1 for value, size in fields for i in range(size - 1, -1, -1)]
+
+
+PATTERN = [0x03, 0x00, 0x10, 0x00]
+WILD = [0, 0, 0, 0xFF]
+
+
 class Bus:
     """Drives the watched SPI pins and records what the chip reports."""
 
@@ -16,12 +28,38 @@ class Bus:
         self.received = []
         self.rises = 0
         self.arm = 0
+        self.set_pins = 0b100  # SET_CS_N idles high
+        self.levels = (0, 0, 1)
         self.fires = []  # (start time, length) of each TRIG pulse, in ns
         self.last_edge = 0  # when SCLK last rose
 
     def pins(self, sclk, data, cs_n):
         self.levels = (sclk, data, cs_n)
-        self.dut.ui_in.value = sclk | (data << 1) | (cs_n << 2) | (self.arm << 6)
+        self.dut.ui_in.value = (
+            sclk | (data << 1) | (cs_n << 2) | (self.set_pins << 3) | (self.arm << 6)
+        )
+
+    async def load_bits(self, bits):
+        """Send bits to the settings port. Returns the bits that came out."""
+        out = []
+
+        async def step(set_clk, set_data, set_cs_n, wait):
+            self.set_pins = set_clk | (set_data << 1) | (set_cs_n << 2)
+            self.pins(*self.levels)
+            await Timer(wait, unit="ns")
+
+        await Timer(random.randint(1, 40), unit="ns")
+        await step(0, 0, 0, 100)
+        for bit in bits:
+            await step(0, bit, 0, HALF_BIT)
+            out.append((int(self.dut.uo_out.value) >> 4) & 1)
+            await step(1, bit, 0, HALF_BIT)
+        await step(0, 0, 0, HALF_BIT)
+        await step(0, 0, 1, 200)
+        return out
+
+    async def load(self, pattern, wild=(0, 0, 0, 0), n=1, repeat=0):
+        return await self.load_bits(settings_bits(pattern, wild, n, repeat))
 
     async def press_arm(self):
         for level in (1, 0):
@@ -145,7 +183,7 @@ async def test_5_random(dut):
     assert bus.received == expected
 
 
-# ---- Whole chip, using the fixed pattern 03 00 10 ?? ----
+# ---- Whole chip, with the pattern 03 00 10 ?? ----
 
 
 @cocotb.test()
@@ -153,6 +191,7 @@ async def test_6_fires_on_pattern(dut):
     """A4, P1: fires once on a match, then disarms."""
     bus = Bus(dut)
     await bus.start()
+    await bus.load(PATTERN, WILD)
     await bus.send([0x03, 0x00, 0x10, 0x55])
     assert len(bus.fires) == 0, "fired without being armed"
     await bus.press_arm()
@@ -171,6 +210,7 @@ async def test_7_pulse_timing(dut):
     """S3: within 120 ns of the last bit, and 100 ns long."""
     bus = Bus(dut)
     await bus.start()
+    await bus.load(PATTERN, WILD)
     for _ in range(50):
         await bus.press_arm()
         await bus.send([0x03, 0x00, 0x10, 0xFF])
@@ -186,6 +226,7 @@ async def test_8_arm_mid_message(dut):
     """A2: arming partway through a message waits for the next one."""
     bus = Bus(dut)
     await bus.start()
+    await bus.load(PATTERN, WILD)
     sending = cocotb.start_soon(bus.send([0x03, 0x00, 0x10, 0x55]))
     await Timer(1500, unit="ns")
     await bus.press_arm()
@@ -194,3 +235,103 @@ async def test_8_arm_mid_message(dut):
     assert bus.armed == 1
     await bus.send([0x03, 0x00, 0x10, 0x55])
     assert len(bus.fires) == 1, "missed the next message"
+
+
+# ---- Settings port ----
+
+
+@cocotb.test()
+async def test_9_needs_a_load(dut):
+    """C2, C4: can't arm after reset until settings are loaded."""
+    bus = Bus(dut)
+    await bus.start()
+    await bus.press_arm()
+    assert bus.armed == 0, "armed with no settings"
+    await bus.load([0x9F])
+    assert bus.armed == 0, "loading should not arm the chip by itself"
+    await bus.press_arm()
+    assert bus.armed == 1, "should arm after a good load"
+    dut.rst_n.value = 0
+    await ClockCycles(dut.clk, 5)
+    await FallingEdge(dut.clk)
+    dut.rst_n.value = 1
+    await bus.press_arm()
+    assert bus.armed == 0, "reset should clear the settings"
+
+
+@cocotb.test()
+async def test_10_wrong_length(dut):
+    """C2: only a load of exactly 80 bits counts."""
+    bus = Bus(dut)
+    await bus.start()
+    good = settings_bits([0x9F])
+    for length in (1, 50, 79, 81, 160, 208):
+        await bus.load_bits((good * 3)[:length])
+        await bus.press_arm()
+        assert bus.armed == 0, f"armed after a {length}-bit load"
+        await bus.load_bits(good)
+        await bus.press_arm()
+        assert bus.armed == 1, f"a good load should work after a {length}-bit one"
+
+
+@cocotb.test()
+async def test_11_loading_disarms(dut):
+    """A1, A6: a load disarms, and ARM is ignored during it."""
+    bus = Bus(dut)
+    await bus.start()
+    await bus.load([0x9F])
+    await bus.press_arm()
+    assert bus.armed == 1
+    loading = cocotb.start_soon(bus.load([0x9F]))
+    await Timer(2000, unit="ns")
+    assert bus.armed == 0, "loading should disarm"
+    await bus.press_arm()
+    assert bus.armed == 0, "ARM should be ignored during a load"
+    await loading
+    assert bus.armed == 0, "should stay disarmed after the load"
+    await bus.send([0x9F])
+    assert len(bus.fires) == 0
+
+
+@cocotb.test()
+async def test_12_readback(dut):
+    """C3: the old settings come out while new ones go in."""
+    bus = Bus(dut)
+    await bus.start()
+    old = [0] * 80
+    for _ in range(20):
+        new = [random.randint(0, 1) for _ in range(80)]
+        assert await bus.load_bits(new) == old, "wrong bits on SET_OUT"
+        old = new
+
+
+@cocotb.test()
+async def test_13_random_settings(dut):
+    """C1: every setting lands in the right place."""
+    bus = Bus(dut)
+    await bus.start()
+    hits = 0
+    for _ in range(150):
+        length = random.randint(1, 4)
+        pattern = [random.randrange(256) for _ in range(length)]
+        wild = [random.choice([0, 0xFF, random.randrange(256)]) for _ in range(4)]
+        n, repeat = random.randint(1, 3), random.randint(0, 1)
+        await bus.load(pattern, wild, n, repeat)
+        await bus.press_arm()
+        bus.fires.clear()
+        matches = expected = 0
+        for _ in range(8):
+            message = [p ^ (random.randrange(256) & w) for p, w in zip(pattern, wild)]
+            if random.random() < 0.3:
+                message[random.randrange(length)] ^= 1 << random.randrange(8)
+            message += [random.randrange(256)] * random.randint(0, 1)
+            await bus.send(message)
+            if all((m ^ p) & ~w & 0xFF == 0 for m, p, w in zip(message, pattern, wild)):
+                matches += 1
+                expected = matches // n if repeat else min(matches // n, 1)
+            assert len(bus.fires) == expected, (
+                f"pattern {bytes(pattern).hex(' ')} wild {bytes(wild[:length]).hex(' ')} "
+                f"N={n} repeat={repeat}: expected {expected} pulses, got {len(bus.fires)}"
+            )
+        hits += expected
+    assert hits > 100

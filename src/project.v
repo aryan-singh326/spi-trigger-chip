@@ -25,14 +25,36 @@ module tt_um_aryan_singh326_spi_trigger (
   wire       armed;
   wire       seen;
 
-  // Temporary fixed settings, until the settings port is built.
-  // Pattern: 03 00 10 ??   (a 1 in "wild" means "ignore this bit")
-  wire [31:0] pattern     = 32'h03_00_10_00;
-  wire [31:0] wild        = 32'h00_00_00_FF;
-  wire [1:0]  last_byte   = 2'd3;  // pattern length minus 1
-  wire [7:0]  n_matches   = 8'd1;
-  wire        repeat_mode = 1'b0;
+  wire        loading;
+  wire        loaded;
+  wire        set_out;
+  wire [31:0] pattern;
+  wire [31:0] wild;
+  wire [7:0]  n_matches;
+  wire [1:0]  last_byte;
+  wire [1:0]  mode;
+  wire        repeat_mode;
+  wire        clear_mem;
 
+  settings st (
+      .clk        (clk),
+      .rst_n      (rst_n),
+      .set_clk    (ui_in[3]),
+      .set_data   (ui_in[4]),
+      .set_cs_n   (ui_in[5]),
+      .set_out    (set_out),
+      .loading    (loading),
+      .loaded     (loaded),
+      .pattern    (pattern),
+      .wild       (wild),
+      .n_matches  (n_matches),
+      .last_byte  (last_byte),
+      .mode       (mode),
+      .repeat_mode(repeat_mode),
+      .clear_mem  (clear_mem)
+  );
+
+    wire block = loading | ~loaded;
   spi_rx rx (
       .clk       (clk),
       .rst_n     (rst_n),
@@ -61,7 +83,7 @@ module tt_um_aryan_singh326_spi_trigger (
       .clk        (clk),
       .rst_n      (rst_n),
       .arm        (ui_in[6]),
-      .block      (1'b0),  // later: learning or loading settings
+      .block      (block),
       .in_msg     (in_msg),
       .match      (match),
       .n_matches  (n_matches),
@@ -72,10 +94,10 @@ module tt_um_aryan_singh326_spi_trigger (
   );
 
   // uo[7] and uo[6] are temporary, so the tests can see inside
-  assign uo_out  = {byte_valid, sclk_rise, 3'b000, seen, armed, trig};
+  assign uo_out  = {byte_valid, sclk_rise, 1'b0, set_out, 1'b0, seen, armed, trig};
   assign uio_out = byte_data;  // LAST_BYTE
   assign uio_oe  = 8'hFF;      // all uio pins are outputs
 
-  wire _unused = &{ena, ui_in[7], ui_in[5:3], uio_in, 1'b0};
+  wire _unused = &{ena, ui_in[7], uio_in, mode, clear_mem, 1'b0};
 
 endmodule
