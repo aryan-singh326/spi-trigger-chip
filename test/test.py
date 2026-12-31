@@ -8,11 +8,12 @@ from cocotb.utils import get_sim_time
 HALF_BIT = 50  # ns, so SCLK runs at 10 MHz
 
 
-def settings_bits(pattern, wild=(0, 0, 0, 0), n=1, repeat=0):
+def settings_bits(pattern, wild=(0, 0, 0, 0), n=1, repeat=0, mode=0, clear=0):
     """The 80-bit load, in the order from rule C1. First bit first."""
     full = list(pattern) + [random.randrange(256) for _ in range(4 - len(pattern))]
     fields = [(b, 8) for b in full] + [(b, 8) for b in wild]
-    fields += [(n, 8), (len(pattern) - 1, 2), (0, 2), (repeat, 1), (0, 1), (0, 2)]
+    fields += [(n, 8), (len(pattern) - 1, 2)]
+    fields += [(mode, 2), (repeat, 1), (clear, 1), (0, 2)]
     return [(value >> i) & 1 for value, size in fields for i in range(size - 1, -1, -1)]
 
 
@@ -28,6 +29,7 @@ class Bus:
         self.received = []
         self.rises = 0
         self.arm = 0
+        self.learn = 0
         self.set_pins = 0b100  # SET_CS_N idles high
         self.levels = (0, 0, 1)
         self.fires = []  # (start time, length) of each TRIG pulse, in ns
@@ -36,7 +38,8 @@ class Bus:
     def pins(self, sclk, data, cs_n):
         self.levels = (sclk, data, cs_n)
         self.dut.ui_in.value = (
-            sclk | (data << 1) | (cs_n << 2) | (self.set_pins << 3) | (self.arm << 6)
+            sclk | (data << 1) | (cs_n << 2) | (self.set_pins << 3)
+            | (self.arm << 6) | (self.learn << 7)
         )
 
     async def load_bits(self, bits):
@@ -58,8 +61,26 @@ class Bus:
         await step(0, 0, 1, 200)
         return out
 
-    async def load(self, pattern, wild=(0, 0, 0, 0), n=1, repeat=0):
-        return await self.load_bits(settings_bits(pattern, wild, n, repeat))
+    async def load(self, pattern, wild=(0, 0, 0, 0), n=1, repeat=0, mode=0, clear=0):
+        bits = settings_bits(pattern, wild, n, repeat, mode, clear)
+        return await self.load_bits(bits)
+
+    async def set_learn(self, level):
+        self.learn = level
+        self.pins(*self.levels)
+        await Timer(100, unit="ns")
+
+    async def teach(self, commands):
+        await self.set_learn(1)
+        for command in commands:
+            await self.send([command])
+        await self.set_learn(0)
+
+    async def count_fires(self, message):
+        """Send a message and return how many times TRIG fired."""
+        self.fires.clear()
+        await self.send(message)
+        return len(self.fires)
 
     async def press_arm(self):
         for level in (1, 0):
@@ -335,3 +356,186 @@ async def test_13_random_settings(dut):
             )
         hits += expected
     assert hits > 100
+
+
+# ---- Learning mode ----
+
+PATTERN_MODE, UNSEEN_MODE, BOTH_MODE = 0, 1, 2
+
+
+@cocotb.test()
+async def test_14_unseen(dut):
+    """L1, L2: fires on new commands only, and doesn't learn them."""
+    bus = Bus(dut)
+    await bus.start()
+    await bus.teach([0x03, 0x9F])
+    await bus.load([0x00], repeat=1, mode=UNSEEN_MODE)
+    await bus.press_arm()
+    assert await bus.count_fires([0x03, 0x55]) == 0, "fired on a learned command"
+    assert await bus.count_fires([0xC7]) == 1, "missed an unseen command"
+    assert await bus.count_fires([0xC7]) == 1, "it learned the unseen command"
+    assert await bus.count_fires([0x9F]) == 0, "fired on a learned command"
+
+
+@cocotb.test()
+async def test_15_all_commands(dut):
+    """L1: every one of the 256 commands has its own memory."""
+    bus = Bus(dut)
+    await bus.start()
+    known = set(random.sample(range(256), 128))
+    await bus.teach(random.sample(sorted(known), 128))
+    await bus.load([0x00], repeat=1, mode=UNSEEN_MODE)
+    await bus.press_arm()
+    for command in range(256):
+        fires = await bus.count_fires([command])
+        assert fires == (command not in known), f"wrong result for {command:#04x}"
+
+
+@cocotb.test()
+async def test_16_learn_disarms(dut):
+    """A1, A6: LEARN disarms, and ARM must rise again afterwards."""
+    bus = Bus(dut)
+    await bus.start()
+    await bus.load([0x9F])
+    await bus.press_arm()
+    assert bus.armed == 1
+    await bus.set_learn(1)
+    assert (int(dut.uo_out.value) >> 3) & 1 == 1, "LEARNING should be high"
+    assert bus.armed == 0, "LEARN should disarm"
+    await bus.press_arm()
+    assert bus.armed == 0, "ARM should be ignored while learning"
+    await bus.set_learn(0)
+    assert (int(dut.uo_out.value) >> 3) & 1 == 0, "LEARNING should be low"
+    assert bus.armed == 0, "should stay disarmed until ARM rises again"
+    await bus.press_arm()
+    assert bus.armed == 1
+
+
+@cocotb.test()
+async def test_17_learn_mid_message(dut):
+    """A2: LEARN rising mid-message waits for the next message."""
+    bus = Bus(dut)
+    await bus.start()
+    await bus.load([0x00], repeat=1, mode=UNSEEN_MODE)
+    # Try many moments, most of them close to the end of the first byte
+    for i, wait in enumerate([300, 600] + list(range(980, 1200, 5))):
+        sending = cocotb.start_soon(bus.send([i, 0xEE]))
+        await Timer(wait, unit="ns")
+        await bus.set_learn(1)
+        await sending
+        await bus.set_learn(0)
+        await bus.press_arm()
+        assert await bus.count_fires([i]) == 1, "learned from a partly seen message"
+
+
+@cocotb.test()
+async def test_18_memory(dut):
+    """L3, C4: memory lasts until a clear setting or a reset."""
+    bus = Bus(dut)
+    await bus.start()
+
+    async def knows(command):
+        await bus.press_arm()
+        return await bus.count_fires([command]) == 0
+
+    await bus.teach([0x03])
+    await bus.load([0x00], repeat=1, mode=UNSEEN_MODE)
+    assert await knows(0x03), "a normal load should keep the memory"
+    await bus.teach([0x05])
+    assert await knows(0x03) and await knows(0x05), "learning again should add"
+    clear = settings_bits([0xFF] * 4, [0xFF] * 4, 255, 1, UNSEEN_MODE, 1)
+    await bus.load_bits((clear * 2)[:79])
+    await bus.load_bits((clear * 2)[:81])
+    await bus.load([0x00], repeat=1, mode=UNSEEN_MODE)
+    assert await knows(0x03), "a load of the wrong length must not clear"
+    await bus.load([0x00], repeat=1, mode=UNSEEN_MODE, clear=1)
+    assert not await knows(0x03) and not await knows(0x05), "clear did not work"
+    await bus.teach([0x07])
+    assert await knows(0x07), "can't learn after a clear"
+    dut.rst_n.value = 0
+    await ClockCycles(dut.clk, 5)
+    await FallingEdge(dut.clk)
+    dut.rst_n.value = 1
+    await bus.load([0x00], repeat=1, mode=UNSEEN_MODE)
+    assert not await knows(0x07), "reset should empty the memory"
+
+
+@cocotb.test()
+async def test_19_only_commands(dut):
+    """L1, M3: learns only the first byte, and only if it finished."""
+    bus = Bus(dut)
+    await bus.start()
+    await bus.set_learn(1)
+    await bus.send([0x03, 0x44, 0x55])
+    await bus.send_bits([1, 0, 0, 1])
+    await bus.send_bits([0, 0, 0, 0, 0, 1, 1, 0], cs_n=1)
+    await bus.set_learn(0)
+    await bus.load([0x00], repeat=1, mode=UNSEEN_MODE)
+    await bus.press_arm()
+    for command in range(256):
+        fires = await bus.count_fires([command])
+        assert fires == (command != 0x03), f"wrong result for {command:#04x}"
+
+
+@cocotb.test()
+async def test_20_modes(dut):
+    """C1, A3: each mode uses the right trigger, once per message."""
+    bus = Bus(dut)
+    await bus.start()
+    await bus.teach([0x03])
+    pattern_only, unseen_only, neither, both = (
+        [0x03, 0x10], [0xC7, 0x10], [0x03, 0x11], [0xD8, 0x10],
+    )
+    wild = [0xFF, 0, 0, 0]
+    for mode, want in ((0, "1101"), (1, "0101"), (2, "1101"), (3, "1101")):
+        await bus.load([0x00, 0x10], wild, repeat=1, mode=mode)
+        await bus.press_arm()
+        got = ""
+        for message in (pattern_only, unseen_only, neither, both):
+            got += str(await bus.count_fires(message))
+        assert got == want, f"mode {mode}: expected {want}, got {got}"
+    # One message that is both must count once, so N=2 needs two messages
+    await bus.load([0x00, 0x10], wild, n=2, repeat=1, mode=BOTH_MODE)
+    await bus.press_arm()
+    assert await bus.count_fires(both) == 0, "counted one message twice"
+    assert await bus.count_fires(both) == 1
+
+
+@cocotb.test()
+async def test_21_everything(dut):
+    """600 random messages with random settings, modes and learning."""
+    bus = Bus(dut)
+    await bus.start()
+    known, total = set(), 0
+    for _ in range(60):
+        if random.random() < 0.6:
+            new = random.sample(range(16), random.randint(1, 5))
+            await bus.teach(new)
+            known |= set(new)
+        clear = random.random() < 0.2
+        mode, repeat, n = random.randint(0, 3), random.randint(0, 1), random.randint(1, 3)
+        pattern = [random.randrange(16) for _ in range(random.randint(1, 3))]
+        await bus.load(pattern, n=n, repeat=repeat, mode=mode, clear=clear)
+        if clear:
+            known.clear()
+        await bus.press_arm()
+        count, armed = 0, True
+        for _ in range(10):
+            message = [random.randrange(16) for _ in range(random.randint(1, 4))]
+            if random.random() < 0.4:
+                message = pattern + message[:1]
+            is_match = message[: len(pattern)] == pattern
+            is_new = message[0] not in known
+            hit = (is_match and mode != 1) or (is_new and mode != 0)
+            want = 0
+            if armed and hit:
+                count += 1
+                if count == n:
+                    want, count, armed = 1, 0, bool(repeat)
+            got = await bus.count_fires(message)
+            assert got == want, (
+                f"mode {mode} N={n} repeat={repeat} pattern {bytes(pattern).hex(' ')} "
+                f"message {bytes(message).hex(' ')} new={is_new}: expected {want}, got {got}"
+            )
+            total += want
+    assert total > 50

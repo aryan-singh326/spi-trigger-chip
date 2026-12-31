@@ -1,19 +1,20 @@
+
+`default_nettype none
+
 /*
  * Copyright (c) 2024 Your Name
  * SPDX-License-Identifier: Apache-2.0
  */
 
-`default_nettype none
-
 module tt_um_aryan_singh326_spi_trigger (
-    input  wire [7:0] ui_in,    // Dedicated inputs
-    output wire [7:0] uo_out,   // Dedicated outputs
-    input  wire [7:0] uio_in,   // IOs: Input path
-    output wire [7:0] uio_out,  // IOs: Output path
-    output wire [7:0] uio_oe,   // IOs: Enable path (active high: 0=input, 1=output)
-    input  wire       ena,      // always 1 when the design is powered, so you can ignore it
-    input  wire       clk,      // clock
-    input  wire       rst_n     // reset_n - low to reset
+    input  wire [7:0] ui_in,
+    output wire [7:0] uo_out,
+    input  wire [7:0] uio_in,
+    output wire [7:0] uio_out,
+    output wire [7:0] uio_oe,
+    input  wire       ena,
+    input  wire       clk,
+    input  wire       rst_n
 );
 
   wire       in_msg;
@@ -21,6 +22,9 @@ module tt_um_aryan_singh326_spi_trigger (
   wire       byte_valid;
   wire [7:0] byte_data;
   wire       match;
+  wire       unseen;
+  wire       hit;
+  wire       learning;
   wire       trig;
   wire       armed;
   wire       seen;
@@ -36,6 +40,7 @@ module tt_um_aryan_singh326_spi_trigger (
   wire        repeat_mode;
   wire        clear_mem;
 
+  // Settings
   settings st (
       .clk        (clk),
       .rst_n      (rst_n),
@@ -54,7 +59,11 @@ module tt_um_aryan_singh326_spi_trigger (
       .clear_mem  (clear_mem)
   );
 
-    wire block = loading | ~loaded;
+  // Refuse to arm if settings are loading, invalid,
+  // or the chip is currently learning.
+  wire block = loading | ~loaded | learning;
+
+  // SPI receiver
   spi_rx rx (
       .clk       (clk),
       .rst_n     (rst_n),
@@ -67,6 +76,7 @@ module tt_um_aryan_singh326_spi_trigger (
       .byte_data (byte_data)
   );
 
+  // Pattern matcher
   matcher pm (
       .clk       (clk),
       .rst_n     (rst_n),
@@ -79,13 +89,39 @@ module tt_um_aryan_singh326_spi_trigger (
       .match     (match)
   );
 
+  // Learning module
+  learn lr (
+      .clk       (clk),
+      .rst_n     (rst_n),
+      .learn_pin (ui_in[7]),
+      .in_msg    (in_msg),
+      .byte_valid(byte_valid),
+      .byte_data (byte_data),
+      .loaded    (loaded),
+      .clear_mem (clear_mem),
+      .learning  (learning),
+      .unseen    (unseen)
+  );
+
+  // Combine pattern matches and unseen commands
+  hit ht (
+      .clk   (clk),
+      .rst_n (rst_n),
+      .in_msg(in_msg),
+      .match (match),
+      .unseen(unseen),
+      .mode  (mode),
+      .hit   (hit)
+  );
+
+  // Trigger controller
   trigger tc (
       .clk        (clk),
       .rst_n      (rst_n),
       .arm        (ui_in[6]),
       .block      (block),
       .in_msg     (in_msg),
-      .match      (match),
+      .match      (hit),
       .n_matches  (n_matches),
       .repeat_mode(repeat_mode),
       .trig       (trig),
@@ -93,11 +129,21 @@ module tt_um_aryan_singh326_spi_trigger (
       .seen       (seen)
   );
 
-  // uo[7] and uo[6] are temporary, so the tests can see inside
-  assign uo_out  = {byte_valid, sclk_rise, 1'b0, set_out, 1'b0, seen, armed, trig};
-  assign uio_out = byte_data;  // LAST_BYTE
-  assign uio_oe  = 8'hFF;      // all uio pins are outputs
+  // Output assignments
+  assign uo_out = {
+      byte_valid,
+      sclk_rise,
+      1'b0,
+      set_out,
+      learning,
+      seen,
+      armed,
+      trig
+  };
 
-  wire _unused = &{ena, ui_in[7], uio_in, mode, clear_mem, 1'b0};
+  assign uio_out = byte_data;
+  assign uio_oe  = 8'hFF;
+
+  wire _unused = &{ena, uio_in, 1'b0};
 
 endmodule
