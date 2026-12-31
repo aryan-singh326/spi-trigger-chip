@@ -42,8 +42,16 @@ class Bus:
             | (self.arm << 6) | (self.learn << 7)
         )
 
-    async def load_bits(self, bits):
-        """Send bits to the settings port. Returns the bits that came out."""
+    async def load_bits(
+        self, bits, low_ns=HALF_BIT, high_ns=HALF_BIT,
+        pre_cs_ns=None, post_cs_ns=200
+    ):
+        """Send bits to the settings port. Returns the bits that came out.
+
+        low_ns/high_ns independently control the low and high SCLK phases.
+        pre_cs_ns controls the delay before asserting SET_CS_N; post_cs_ns
+        controls the high-CS interval after the load.
+        """
         out = []
 
         async def step(set_clk, set_data, set_cs_n, wait):
@@ -51,19 +59,27 @@ class Bus:
             self.pins(*self.levels)
             await Timer(wait, unit="ns")
 
-        await Timer(random.randint(1, 40), unit="ns")
+        if pre_cs_ns is None:
+            pre_cs_ns = random.randint(1, 40)
+        await Timer(pre_cs_ns, unit="ns")
         await step(0, 0, 0, 100)
         for bit in bits:
-            await step(0, bit, 0, HALF_BIT)
+            await step(0, bit, 0, low_ns)
             out.append((int(self.dut.uo_out.value) >> 4) & 1)
-            await step(1, bit, 0, HALF_BIT)
-        await step(0, 0, 0, HALF_BIT)
-        await step(0, 0, 1, 200)
+            await step(1, bit, 0, high_ns)
+        await step(0, 0, 0, low_ns)
+        await step(0, 0, 1, post_cs_ns)
         return out
 
-    async def load(self, pattern, wild=(0, 0, 0, 0), n=1, repeat=0, mode=0, clear=0):
+    async def load(
+        self, pattern, wild=(0, 0, 0, 0), n=1, repeat=0, mode=0,
+        clear=0, low_ns=HALF_BIT, high_ns=HALF_BIT,
+        pre_cs_ns=None, post_cs_ns=200
+    ):
         bits = settings_bits(pattern, wild, n, repeat, mode, clear)
-        return await self.load_bits(bits)
+        return await self.load_bits(
+            bits, low_ns, high_ns, pre_cs_ns, post_cs_ns
+        )
 
     async def set_learn(self, level):
         self.learn = level
@@ -126,7 +142,9 @@ class Bus:
                 self.fires.append((high_since, now - high_since))
                 high_since = None
 
-    async def send_bits(self, bits, idle=0, cs_n=0):
+    async def send_bits(
+        self, bits, idle=0, cs_n=0, low_ns=HALF_BIT, high_ns=HALF_BIT
+    ):
         """Send one message. idle=0 is SPI mode 0, idle=1 is mode 3."""
         await Timer(random.randint(1, 40), unit="ns")  # not lined up with clk
         self.pins(idle, 0, 1)  # settle SCLK at its idle level first
@@ -135,18 +153,31 @@ class Bus:
         await Timer(100, unit="ns")
         for bit in bits:
             self.pins(0, bit, cs_n)
-            await Timer(HALF_BIT, unit="ns")
+            await Timer(low_ns, unit="ns")
             self.pins(1, bit, cs_n)
             self.last_edge = get_sim_time("ns")
-            await Timer(HALF_BIT, unit="ns")
+            await Timer(high_ns, unit="ns")
         self.pins(idle, 0, cs_n)
-        await Timer(HALF_BIT, unit="ns")
+        await Timer(high_ns, unit="ns")
         self.pins(idle, 0, 1)
         await Timer(200, unit="ns")
 
-    async def send(self, data, idle=0):
+    async def send(self, data, idle=0, low_ns=HALF_BIT, high_ns=HALF_BIT):
         bits = [(byte >> i) & 1 for byte in data for i in range(7, -1, -1)]
-        await self.send_bits(bits, idle)
+        await self.send_bits(bits, idle, low_ns=low_ns, high_ns=high_ns)
+
+    async def reset(self):
+        """Assert reset long enough to clear synchronous and asynchronous state."""
+        self.dut.rst_n.value = 0
+        await ClockCycles(self.dut.clk, 5)
+        await FallingEdge(self.dut.clk)
+        self.dut.rst_n.value = 1
+        await ClockCycles(self.dut.clk, 2)
+
+    @property
+    def seen(self):
+        # A5: SEEN is exposed on uo_out[2].
+        return (int(self.dut.uo_out.value) >> 2) & 1
 
 
 @cocotb.test()
@@ -563,3 +594,253 @@ async def test_22_short_gap(dut):
         await Timer(40, unit="ns")
     await Timer(200, unit="ns")
     assert len(bus.fires) == 300, f"300 messages, but {len(bus.fires)} pulses"
+
+
+# ---- Additional pin-level and boundary coverage ----
+
+
+@cocotb.test()
+async def test_23_unseen_trigger_timing(dut):
+    """S3: an unseen-command trigger has the specified delay and pulse width."""
+    bus = Bus(dut)
+    await bus.start()
+    await bus.teach([0x03, 0x9F])
+    await bus.load([0x00], repeat=1, mode=UNSEEN_MODE)
+    for command in (0xC7, 0xD8, 0xA6, 0x71, 0xE2):
+        await bus.press_arm()
+        bus.fires.clear()
+        await bus.send([command])
+        assert len(bus.fires) == 1, f"unseen command {command:#04x} did not trigger"
+        start, length = bus.fires[0]
+        delay = start - bus.last_edge
+        assert 0 < delay <= 120, (
+            f"unseen-command TRIG came {delay} ns after the last bit"
+        )
+        assert length == 100, f"unseen-command TRIG was {length} ns long"
+
+
+@cocotb.test()
+async def test_24_seen_pin(dut):
+    """A5: SEEN goes high on the first match, and clears on the next arm."""
+    bus = Bus(dut)
+    await bus.start()
+    await bus.teach([0x03])
+    # N=2, so the first match sets SEEN without firing TRIG
+    for mode, match, other in ((UNSEEN_MODE, 0xC7, 0x03), (PATTERN_MODE, 0x9F, 0xC7)):
+        await bus.load([0x9F], n=2, repeat=1, mode=mode)
+        await bus.press_arm()
+        bus.fires.clear()
+        await bus.send([other])
+        assert bus.seen == 0, "SEEN went high without a match"
+        await bus.send([match])
+        assert bus.seen == 1, "SEEN missed the first match"
+        assert len(bus.fires) == 0, "fired on the first match with N=2"
+        await bus.send([other])
+        assert bus.seen == 1, "SEEN should stay high until the next arm"
+        await bus.press_arm()
+        assert bus.seen == 0, "arming should clear SEEN"
+
+
+@cocotb.test()
+async def test_25_n_255_through_settings_pins(dut):
+    """A3: N=255 is loaded through SET pins and triggers on match 255."""
+    bus = Bus(dut)
+    await bus.start()
+    await bus.load([0xA5], n=255, repeat=0)
+    await bus.press_arm()
+    for index in range(254):
+        await bus.send([0xA5])
+        assert len(bus.fires) == 0, f"triggered early at match {index + 1}"
+    await bus.send([0xA5])
+    assert len(bus.fires) == 1, "N=255 did not trigger on the 255th match"
+    assert bus.armed == 0, "one-shot N=255 trigger did not disarm"
+
+
+@cocotb.test()
+async def test_26_n_zero_means_256(dut):
+    """A3: the encoded setting 0 represents N=256."""
+    bus = Bus(dut)
+    await bus.start()
+    await bus.load([0xA5], n=0, repeat=0)
+    await bus.press_arm()
+    for index in range(255):
+        await bus.send([0xA5])
+        assert len(bus.fires) == 0, f"N=0 triggered early at match {index + 1}"
+    await bus.send([0xA5])
+    assert len(bus.fires) == 1, "N=0 did not trigger on the 256th match"
+
+
+@cocotb.test()
+async def test_27_all_outputs_low_after_reset(dut):
+    """C4: reset takes outputs that were high and sets them all low."""
+    bus = Bus(dut)
+    await bus.start()
+    await bus.load([0xA5], repeat=1)
+    await bus.press_arm()
+    await bus.send([0xA5])
+    # Prove the outputs were high first: ARMED, SEEN and SET_OUT
+    assert int(dut.uo_out.value) & 0b10110 == 0b10110, "outputs were not high"
+    assert int(dut.uio_out.value) == 0xA5
+    dut.rst_n.value = 0
+    await ClockCycles(dut.clk, 2)
+    await FallingEdge(dut.clk)
+    assert int(dut.uo_out.value) == 0, f"uo_out = {int(dut.uo_out.value):08b}"
+    assert int(dut.uio_out.value) == 0, f"uio_out = {int(dut.uio_out.value):08b}"
+    dut.rst_n.value = 1
+    # LEARNING can't be high while armed, so check it separately
+    await bus.set_learn(1)
+    assert int(dut.uo_out.value) & 0b1000, "LEARNING was not high"
+    dut.rst_n.value = 0
+    await ClockCycles(dut.clk, 2)
+    await FallingEdge(dut.clk)
+    assert int(dut.uo_out.value) == 0, f"uo_out = {int(dut.uo_out.value):08b}"
+
+
+@cocotb.test()
+async def test_28_reset_mid_message(dut):
+    """C4, M3: reset mid-message drops it and leaves nothing behind."""
+    bus = Bus(dut)
+    await bus.start()
+    for bits_before_reset in range(1, 16):
+        await bus.send([0x5A])
+        bus.pins(0, 0, 0)
+        await Timer(100, unit="ns")
+        for _ in range(bits_before_reset):
+            bus.pins(0, 1, 0)
+            await Timer(HALF_BIT, unit="ns")
+            bus.pins(1, 1, 0)
+            await Timer(HALF_BIT, unit="ns")
+        dut.rst_n.value = 0
+        await ClockCycles(dut.clk, 5)
+        await FallingEdge(dut.clk)
+        # Check during reset: SCLK is still high, so SCLK_RISE pulses afterwards
+        assert int(dut.uo_out.value) == 0, "uo_out not low during reset"
+        assert int(dut.uio_out.value) == 0, "LAST_BYTE not cleared by reset"
+        dut.rst_n.value = 1
+        bus.received.clear()
+        await bus.send([0x3C, 0x81])
+        assert bus.received == [0x3C, 0x81], (
+            f"reset after {bits_before_reset} bits: got {bytes(bus.received).hex(' ')}"
+        )
+
+
+@cocotb.test()
+async def test_29_reset_mid_settings_load(dut):
+    """C2, C4: a load interrupted by reset doesn't count, even if it carries on."""
+    bus = Bus(dut)
+    await bus.start()
+    for wait in (400, 1000, 4000, 7000, 8000):
+        loading = cocotb.start_soon(bus.load([0x9F]))
+        await Timer(wait, unit="ns")
+        assert not loading.done(), "the load finished before the reset"
+        await bus.reset()
+        await loading  # the rest of the 80 bits still arrive
+        await bus.press_arm()
+        assert bus.armed == 0, f"armed after a reset {wait} ns into a load"
+        await bus.load([0x9F])
+        await bus.press_arm()
+        assert bus.armed == 1, "a full load should work after the reset"
+
+
+@cocotb.test()
+async def test_30_reset_during_trig_pulse(dut):
+    """C4: reset cuts a TRIG pulse short."""
+    bus = Bus(dut)
+    await bus.start()
+    await bus.load([0x9F], repeat=1)
+    await bus.press_arm()
+    sending = cocotb.start_soon(bus.send([0x9F]))
+    for _ in range(200):
+        await FallingEdge(dut.clk)
+        if int(dut.uo_out.value) & 1:
+            break
+    else:
+        assert False, "TRIG never went high"
+    # TRIG normally lasts 5 clocks, so check after 1, not after it has ended
+    dut.rst_n.value = 0
+    await FallingEdge(dut.clk)
+    assert int(dut.uo_out.value) == 0, "reset did not end the TRIG pulse"
+    await ClockCycles(dut.clk, 5)
+    await FallingEdge(dut.clk)
+    dut.rst_n.value = 1
+    await sending
+    assert int(dut.uo_out.value) & 0b11 == 0, "TRIG or ARMED came back after reset"
+
+
+@cocotb.test()
+async def test_31_learn_during_settings_load(dut):
+    """LEARN remains functional while the settings port is loading."""
+    bus = Bus(dut)
+    await bus.start()
+    await bus.set_learn(1)
+    loading = cocotb.start_soon(
+        bus.load([0x00], repeat=1, mode=UNSEEN_MODE)
+    )
+    # This command is deliberately received while the settings transaction
+    # is still in progress on the independent settings SPI port.
+    await bus.send([0x03])
+    await loading
+    await bus.set_learn(0)
+    await bus.press_arm()
+    assert await bus.count_fires([0x03]) == 0, (
+        "command sent during settings load was not learned"
+    )
+    assert await bus.count_fires([0xC7]) == 1, (
+        "unseen command failed after simultaneous LEARN and settings load"
+    )
+
+
+@cocotb.test()
+async def test_32_uneven_spi_clocks_both_ports(dut):
+    """S2: both ports work at 10 MHz when the clock is 30/70 or 70/30."""
+    bus = Bus(dut)
+    await bus.start()
+    old = [0] * 80
+    for low, high in ((30, 70), (70, 30)) * 10:
+        # The next load reads this one back, which proves that it went in
+        pattern = [random.randrange(256), random.randrange(256)]
+        new = settings_bits(pattern, repeat=1)
+        got = await bus.load_bits(new, low_ns=low, high_ns=high)
+        assert got == old, f"settings readback failed at {low}/{high} ns"
+        old = new
+        await bus.press_arm()
+        bus.received.clear()
+        bus.fires.clear()
+        await bus.send(pattern, low_ns=low, high_ns=high)
+        assert bus.received == pattern, f"watched port failed at {low}/{high} ns"
+        assert len(bus.fires) == 1, f"no trigger at {low}/{high} ns"
+
+
+@cocotb.test()
+async def test_33_arm_minimum_high_time(dut):
+    """A1: a 40 ns ARM pulse always arms, whenever it lands."""
+    bus = Bus(dut)
+    await bus.start()
+    await bus.load([0x9F])
+    for _ in range(200):
+        await bus.set_learn(1)  # disarm
+        await bus.set_learn(0)
+        assert bus.armed == 0
+        await Timer(random.randint(1, 40), unit="ns")  # vary the clock alignment
+        bus.arm = 1
+        bus.pins(*bus.levels)
+        await Timer(40, unit="ns")
+        bus.arm = 0
+        bus.pins(*bus.levels)
+        await Timer(100, unit="ns")
+        assert bus.armed == 1, "missed a 40 ns ARM pulse"
+
+
+@cocotb.test()
+async def test_34_minimum_gap_between_settings_loads(dut):
+    """C2: two loads exactly 40 ns apart both work, whenever they land."""
+    bus = Bus(dut)
+    await bus.start()
+    for _ in range(50):
+        first, second = random.sample(range(256), 2)
+        await bus.load([first], repeat=1, post_cs_ns=20)
+        await bus.load([second], repeat=1, pre_cs_ns=20)  # 20 + 20 = 40 ns gap
+        await bus.press_arm()
+        assert bus.armed == 1, "a load 40 ns after another was not accepted"
+        assert await bus.count_fires([first]) == 0, "still using the first load"
+        assert await bus.count_fires([second]) == 1, "not using the second load"
