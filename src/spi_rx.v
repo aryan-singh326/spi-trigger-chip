@@ -7,6 +7,7 @@ module spi_rx (
     input  wire       sclk,
     input  wire       data,
     input  wire       cs_n,
+    output wire       in_msg,
     output wire       sclk_rise,
     output reg        byte_valid,
     output reg  [7:0] byte_data
@@ -30,6 +31,7 @@ module spi_rx (
   end
 
   assign sclk_rise = sclk_s[1] & ~sclk_s[2];
+  assign in_msg = ~cs_s[1];
 
   // ---- Part 2: receiver ----
   reg [6:0] shift;
