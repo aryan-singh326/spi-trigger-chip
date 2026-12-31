@@ -45,8 +45,8 @@ pinout:
   uo[3]: "LEARNING"
   uo[4]: "SET_OUT"
   uo[5]: ""
-  uo[6]: ""
-  uo[7]: ""
+  uo[6]: "SCLK_RISE"
+  uo[7]: "BYTE_VALID"
 
   # Bidirectional pins
   uio[0]: "LAST_BYTE[0]"

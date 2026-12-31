@@ -9,7 +9,7 @@ You can also include images in this folder and reference them in the markdown. E
 
 ## How it works
 
-Input synchronizer that "learns" certain messages and fires on those messages only through SPI. 
+The chip monitors SPI communication, either looking for a specific byte pattern or detecting commands it has never seen before. You configure its detection settings, optionally teach it known commands, arm it, and it produces a trigger when the required number of matching messages has been detected.
 ## How to test
 
 Test through test.py

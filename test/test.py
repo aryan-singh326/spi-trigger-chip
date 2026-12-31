@@ -539,3 +539,27 @@ async def test_21_everything(dut):
             )
             total += want
     assert total > 50
+
+
+@cocotb.test()
+async def test_22_short_gap(dut):
+    """M5: messages only 40 ns apart are kept separate."""
+    bus = Bus(dut)
+    await bus.start()
+    await bus.load([0x9F, 0x3A], repeat=1)
+    await bus.press_arm()
+    bits = [(byte >> i) & 1 for byte in (0x9F, 0x3A) for i in range(7, -1, -1)]
+    for _ in range(300):
+        bus.pins(0, 0, 0)  # CS_N low: the message starts
+        await Timer(random.randint(60, 100), unit="ns")  # vary the clock alignment
+        for bit in bits:
+            bus.pins(0, bit, 0)
+            await Timer(HALF_BIT, unit="ns")
+            bus.pins(1, bit, 0)
+            await Timer(HALF_BIT, unit="ns")
+        bus.pins(0, 0, 0)
+        await Timer(HALF_BIT, unit="ns")
+        bus.pins(0, 0, 1)  # CS_N high, for only 40 ns
+        await Timer(40, unit="ns")
+    await Timer(200, unit="ns")
+    assert len(bus.fires) == 300, f"300 messages, but {len(bus.fires)} pulses"

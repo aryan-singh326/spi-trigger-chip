@@ -129,7 +129,7 @@ module tt_um_aryan_singh326_spi_trigger (
       .seen       (seen)
   );
 
-  // Output assignments
+  // uo[7] and uo[6] are debug outputs, for checking the receiver on the real chip
   assign uo_out = {
       byte_valid,
       sclk_rise,
