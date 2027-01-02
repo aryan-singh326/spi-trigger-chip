@@ -844,3 +844,32 @@ async def test_34_minimum_gap_between_settings_loads(dut):
         assert bus.armed == 1, "a load 40 ns after another was not accepted"
         assert await bus.count_fires([first]) == 0, "still using the first load"
         assert await bus.count_fires([second]) == 1, "not using the second load"
+
+@cocotb.test()
+async def test_35_full_memory(dut):
+    """L1: all 256 commands can be remembered at the same time."""
+    bus = Bus(dut)
+    await bus.start()
+    await bus.teach(random.sample(range(256), 256))
+    await bus.load([0x00], repeat=1, mode=UNSEEN_MODE)
+    await bus.press_arm()
+    for command in range(256):
+        assert await bus.count_fires([command]) == 0, f"forgot {command:#04x}"
+    # Clear it, so that "never fires" can't just mean a dead chip
+    await bus.load([0x00], repeat=1, mode=UNSEEN_MODE, clear=1)
+    await bus.press_arm()
+    for command in range(256):
+        assert await bus.count_fires([command]) == 1, f"still knew {command:#04x}"
+
+
+@cocotb.test()
+async def test_36_n_256_repeat(dut):
+    """A3, A4: N=256 in repeat mode starts counting again after it fires."""
+    bus = Bus(dut)
+    await bus.start()
+    await bus.load([0xA5], n=0, repeat=1)
+    await bus.press_arm()
+    for i in range(1, 513):
+        await bus.send([0xA5])
+        assert len(bus.fires) == i // 256, f"{len(bus.fires)} pulses after {i} matches"
+    assert bus.armed == 1, "repeat mode should stay armed"
